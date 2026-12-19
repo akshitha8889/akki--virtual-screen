@@ -2,16 +2,34 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import time
+import math
 
-# =========================================
-# AR FACE SCREEN - REFERENCE VIDEO PROJECT
-# =========================================
+# =====================================================
+# AR VIRTUAL SCREEN - HAND GESTURE CONTROL
+# =====================================================
 
-WIDTH = 1280
-HEIGHT = 720
+WIDTH = 960
+HEIGHT = 540
+
+CAMERA_INDEX = 0
+
+SMOOTHING = 0.35
+MIN_SCREEN_AREA = 3500
+MIN_CORNER_DISTANCE = 25
 
 PANEL_W = 800
 PANEL_H = 450
+
+# OpenCV uses BGR colours
+CYAN = (255, 245, 0)
+PURPLE = (220, 40, 255)
+ORANGE = (0, 130, 255)
+WHITE = (255, 255, 255)
+DARK = (15, 12, 25)
+
+# =====================================================
+# MEDIAPIPE INITIALIZATION
+# =====================================================
 
 mp_hands = mp.solutions.hands
 mp_face = mp.solutions.face_mesh
@@ -19,29 +37,25 @@ mp_face = mp.solutions.face_mesh
 hands = mp_hands.Hands(
     static_image_mode=False,
     max_num_hands=2,
-    min_detection_confidence=0.65,
-    min_tracking_confidence=0.65
+    model_complexity=1,
+    min_detection_confidence=0.55,
+    min_tracking_confidence=0.55
 )
 
 face_mesh = mp_face.FaceMesh(
     static_image_mode=False,
     max_num_faces=1,
     refine_landmarks=True,
-    min_detection_confidence=0.6,
-    min_tracking_confidence=0.6
+    min_detection_confidence=0.5,
+    min_tracking_confidence=0.5
 )
 
 previous_corners = None
-SMOOTHING = 0.30
-
-CYAN = (255, 240, 0)
-ORANGE = (0, 120, 255)
-PURPLE = (220, 50, 255)
 
 
-# =========================================
-# SMOOTH HAND MOVEMENT
-# =========================================
+# =====================================================
+# SMOOTH MOVEMENT
+# =====================================================
 
 def smooth_points(current, previous):
 
@@ -51,22 +65,33 @@ def smooth_points(current, previous):
     return (
         previous * (1 - SMOOTHING)
         + current * SMOOTHING
+    ).astype(np.float32)
+
+
+# =====================================================
+# DISTANCE BETWEEN POINTS
+# =====================================================
+
+def distance(p1, p2):
+
+    return np.linalg.norm(
+        np.array(p1) - np.array(p2)
     )
 
 
-# =========================================
-# FIND FOUR CORNERS USING TWO HANDS
-# =========================================
+# =====================================================
+# DETECT FOUR SCREEN CORNERS
+# =====================================================
 
 def get_screen_corners(results, width, height):
 
-    if results.multi_hand_landmarks is None:
+    if not results.multi_hand_landmarks:
         return None
 
     if len(results.multi_hand_landmarks) < 2:
         return None
 
-    hand_points = []
+    detected_hands = []
 
     for hand in results.multi_hand_landmarks:
 
@@ -74,53 +99,104 @@ def get_screen_corners(results, width, height):
         index = hand.landmark[8]
         wrist = hand.landmark[0]
 
-        p1 = np.array([
+        thumb_point = np.array([
             thumb.x * width,
             thumb.y * height
-        ])
+        ], dtype=np.float32)
 
-        p2 = np.array([
+        index_point = np.array([
             index.x * width,
             index.y * height
-        ])
+        ], dtype=np.float32)
 
-        hand_points.append({
+        detected_hands.append({
             "wrist_x": wrist.x * width,
-            "points": [p1, p2]
+            "points": [thumb_point, index_point]
         })
 
-    hand_points.sort(key=lambda h: h["wrist_x"])
-
-    left = sorted(
-        hand_points[0]["points"],
-        key=lambda p: p[1]
+    # Arrange hands from left to right
+    detected_hands.sort(
+        key=lambda item: item["wrist_x"]
     )
 
-    right = sorted(
-        hand_points[1]["points"],
-        key=lambda p: p[1]
-    )
+    left_hand = detected_hands[0]["points"]
+    right_hand = detected_hands[1]["points"]
 
+    # Arrange fingertips from top to bottom
+    left_hand.sort(key=lambda p: p[1])
+    right_hand.sort(key=lambda p: p[1])
+
+    # Four virtual screen corners
     corners = np.array([
-        left[0],
-        right[0],
-        right[1],
-        left[1]
+        left_hand[0],
+        right_hand[0],
+        right_hand[1],
+        left_hand[1]
     ], dtype=np.float32)
 
     area = abs(cv2.contourArea(corners))
 
-    if area < 12000:
+    if area < MIN_SCREEN_AREA:
+        return None
+
+    # Check that the corners are not too close
+    for i in range(4):
+
+        next_i = (i + 1) % 4
+
+        if distance(
+            corners[i],
+            corners[next_i]
+        ) < MIN_CORNER_DISTANCE:
+            return None
+
+    # Reject invalid or crossed quadrilaterals
+    if not cv2.isContourConvex(
+        corners.astype(np.int32)
+    ):
         return None
 
     return corners
 
 
-# =========================================
-# GET FACE CROP AND MESH
-# =========================================
+# =====================================================
+# DRAW FUTURISTIC GRID
+# =====================================================
 
-def get_face_panel(frame, face_results, mode):
+def draw_grid(panel):
+
+    h, w = panel.shape[:2]
+
+    for x in range(0, w, 40):
+
+        cv2.line(
+            panel,
+            (x, 0),
+            (x, h),
+            (100, 90, 40),
+            1,
+            cv2.LINE_AA
+        )
+
+    for y in range(0, h, 40):
+
+        cv2.line(
+            panel,
+            (0, y),
+            (w, y),
+            (100, 90, 40),
+            1,
+            cv2.LINE_AA
+        )
+
+    return panel
+
+
+# =====================================================
+# FACE VIRTUAL DISPLAY
+# =====================================================
+
+def create_face_panel(frame, face_results, mode):
 
     if not face_results.multi_face_landmarks:
         return None
@@ -134,10 +210,11 @@ def get_face_panel(frame, face_results, mode):
         for lm in face.landmark
     ], dtype=np.float32)
 
-    x1 = max(0, int(points[:, 0].min() - 65))
-    y1 = max(0, int(points[:, 1].min() - 75))
-    x2 = min(w, int(points[:, 0].max() + 65))
-    y2 = min(h, int(points[:, 1].max() + 75))
+    x1 = max(0, int(points[:, 0].min() - 55))
+    y1 = max(0, int(points[:, 1].min() - 65))
+
+    x2 = min(w, int(points[:, 0].max() + 55))
+    y2 = min(h, int(points[:, 1].max() + 65))
 
     if x2 <= x1 or y2 <= y1:
         return None
@@ -152,29 +229,33 @@ def get_face_panel(frame, face_results, mode):
         (PANEL_W, PANEL_H)
     )
 
-    # Map face landmarks onto the panel
     face_points = []
 
     for px, py in points:
 
-        sx = int((px - x1) * PANEL_W / (x2 - x1))
-        sy = int((py - y1) * PANEL_H / (y2 - y1))
+        sx = int(
+            (px - x1) * PANEL_W / (x2 - x1)
+        )
+
+        sy = int(
+            (py - y1) * PANEL_H / (y2 - y1)
+        )
 
         face_points.append((sx, sy))
 
-    # =====================================
-    # MODE 1 - TRANSPARENT SCREEN
-    # =====================================
+    # MODE 0 - TRANSPARENT CYAN GLASS
 
     if mode == 0:
 
         panel = cv2.addWeighted(
-            panel, 0.75,
-            np.zeros_like(panel), 0.25,
+            panel,
+            0.65,
+            np.zeros_like(panel),
+            0.35,
             0
         )
 
-        color = CYAN
+        draw_grid(panel)
 
         for connection in mp_face.FACEMESH_CONTOURS:
 
@@ -184,14 +265,12 @@ def get_face_panel(frame, face_results, mode):
                 panel,
                 face_points[a],
                 face_points[b],
-                color,
+                CYAN,
                 1,
                 cv2.LINE_AA
             )
 
-    # =====================================
-    # MODE 2 - CYAN NEON FACE MESH
-    # =====================================
+    # MODE 1 - PURPLE FACE MESH
 
     elif mode == 1:
 
@@ -206,8 +285,10 @@ def get_face_panel(frame, face_results, mode):
         )
 
         panel = cv2.addWeighted(
-            panel, 0.55,
-            np.zeros_like(panel), 0.45,
+            panel,
+            0.65,
+            np.zeros_like(panel),
+            0.35,
             0
         )
 
@@ -219,7 +300,7 @@ def get_face_panel(frame, face_results, mode):
                 panel,
                 face_points[a],
                 face_points[b],
-                CYAN,
+                PURPLE,
                 1,
                 cv2.LINE_AA
             )
@@ -232,26 +313,17 @@ def get_face_panel(frame, face_results, mode):
                 panel,
                 face_points[a],
                 face_points[b],
-                (255, 255, 255),
+                WHITE,
                 2,
                 cv2.LINE_AA
             )
 
-    # =====================================
-    # MODE 3 - ORANGE / RED FACE EFFECT
-    # =====================================
+    # MODE 2 - ORANGE HOLOGRAM
 
-    else:
-
-        smooth = cv2.bilateralFilter(
-            panel,
-            9,
-            100,
-            100
-        )
+    elif mode == 2:
 
         gray = cv2.cvtColor(
-            smooth,
+            panel,
             cv2.COLOR_BGR2GRAY
         )
 
@@ -262,8 +334,8 @@ def get_face_panel(frame, face_results, mode):
 
         panel = cv2.convertScaleAbs(
             panel,
-            alpha=1.35,
-            beta=10
+            alpha=1.25,
+            beta=5
         )
 
         for connection in mp_face.FACEMESH_CONTOURS:
@@ -282,9 +354,100 @@ def get_face_panel(frame, face_results, mode):
     return panel
 
 
-# =========================================
-# DISPLAY PANEL BETWEEN HANDS
-# =========================================
+# =====================================================
+# FALLBACK VIRTUAL HUD
+# =====================================================
+
+def create_hud_panel(mode):
+
+    panel = np.zeros(
+        (PANEL_H, PANEL_W, 3),
+        dtype=np.uint8
+    )
+
+    panel[:] = (20, 12, 35)
+
+    draw_grid(panel)
+
+    if mode == 0:
+        color = CYAN
+    elif mode == 1:
+        color = PURPLE
+    else:
+        color = ORANGE
+
+    cv2.rectangle(
+        panel,
+        (12, 12),
+        (PANEL_W - 12, PANEL_H - 12),
+        color,
+        2
+    )
+
+    cv2.putText(
+        panel,
+        "AR VIRTUAL SCREEN",
+        (45, 65),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        1.0,
+        WHITE,
+        2,
+        cv2.LINE_AA
+    )
+
+    cv2.putText(
+        panel,
+        "GESTURE INTERFACE ACTIVE",
+        (45, 110),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        color,
+        2,
+        cv2.LINE_AA
+    )
+
+    # Animated waveform
+    t = time.time()
+
+    previous = None
+
+    for x in range(30, PANEL_W - 30, 4):
+
+        y = int(
+            PANEL_H / 2
+            + math.sin(x * 0.025 + t * 3) * 45
+        )
+
+        if previous is not None:
+
+            cv2.line(
+                panel,
+                previous,
+                (x, y),
+                color,
+                2,
+                cv2.LINE_AA
+            )
+
+        previous = (x, y)
+
+    cv2.putText(
+        panel,
+        "TWO HAND TRACKING",
+        (45, PANEL_H - 45),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.65,
+        WHITE,
+        1,
+        cv2.LINE_AA
+    )
+
+    return panel
+
+
+# =====================================================
+# DISPLAY SCREEN BETWEEN HANDS
+# =====================================================
 
 def display_ar_screen(frame, panel, corners):
 
@@ -319,20 +482,20 @@ def display_ar_screen(frame, panel, corners):
         (WIDTH, HEIGHT)
     )
 
+    # Transparent screen blending
     active = warped_mask > 0
 
-    # Transparent AR blending
     frame[active] = cv2.addWeighted(
         frame[active],
-        0.30,
+        0.35,
         warped[active],
-        0.70,
+        0.65,
         0
     )
 
-    # Neon screen border
     pts = corners.astype(np.int32)
 
+    # Neon glow
     glow = frame.copy()
 
     cv2.polylines(
@@ -340,18 +503,19 @@ def display_ar_screen(frame, panel, corners):
         [pts],
         True,
         PURPLE,
-        12,
+        15,
         cv2.LINE_AA
     )
 
     frame[:] = cv2.addWeighted(
         glow,
-        0.18,
+        0.22,
         frame,
-        0.82,
+        0.78,
         0
     )
 
+    # Main cyan border
     cv2.polylines(
         frame,
         [pts],
@@ -361,30 +525,39 @@ def display_ar_screen(frame, panel, corners):
         cv2.LINE_AA
     )
 
-    # Four corner highlights
+    # White corner highlights
     for point in pts:
 
         cv2.circle(
             frame,
             tuple(point),
-            6,
-            (255, 255, 255),
+            7,
+            WHITE,
             -1,
+            cv2.LINE_AA
+        )
+
+        cv2.circle(
+            frame,
+            tuple(point),
+            13,
+            CYAN,
+            2,
             cv2.LINE_AA
         )
 
     return frame
 
 
-# =========================================
+# =====================================================
 # MAIN APPLICATION
-# =========================================
+# =====================================================
 
 def run():
 
     global previous_corners
 
-    camera = cv2.VideoCapture(0)
+    camera = cv2.VideoCapture(CAMERA_INDEX)
 
     camera.set(
         cv2.CAP_PROP_FRAME_WIDTH,
@@ -398,20 +571,26 @@ def run():
 
     if not camera.isOpened():
 
-        print("Camera not found!")
+        print("ERROR: Camera not found!")
+        print("Check Windows camera permissions.")
         return
 
-    print("AR FACE SCREEN STARTED")
-    print("Show both hands and hold your fingers apart.")
+    print("--------------------------------")
+    print("AR VIRTUAL SCREEN STARTED")
+    print("--------------------------------")
+    print("Show both hands in front of camera.")
+    print("Press M to change visual mode.")
     print("Press Q to exit.")
 
-    start_time = time.time()
+    mode = 0
+    last_mode_change = time.time()
 
     while True:
 
         success, frame = camera.read()
 
         if not success:
+            print("Camera frame could not be read.")
             break
 
         frame = cv2.flip(frame, 1)
@@ -427,21 +606,26 @@ def run():
         )
 
         hand_results = hands.process(rgb)
-
         face_results = face_mesh.process(rgb)
 
-        elapsed = time.time() - start_time
-
-        # Automatically cycle through reference effects
-        mode = int(elapsed / 5) % 3
-
-        # Detect two-hand screen corners
+        # Get four hand corners
         corners = get_screen_corners(
             hand_results,
             WIDTH,
             HEIGHT
         )
 
+        # Build visual panel
+        panel = create_face_panel(
+            frame,
+            face_results,
+            mode
+        )
+
+        if panel is None:
+            panel = create_hud_panel(mode)
+
+        # Display between hands
         if corners is not None:
 
             previous_corners = smooth_points(
@@ -449,43 +633,69 @@ def run():
                 previous_corners
             )
 
-            # Build face effect
-            panel = get_face_panel(
+            frame = display_ar_screen(
                 frame,
-                face_results,
-                mode
+                panel,
+                previous_corners
             )
 
-            if panel is not None:
-
-                frame = display_ar_screen(
-                    frame,
-                    panel,
-                    previous_corners
-                )
+            status = "VIRTUAL SCREEN ACTIVE"
 
         else:
 
             previous_corners = None
 
-            cv2.putText(
-                frame,
-                "HOLD BOTH HANDS IN FRONT OF CAMERA",
-                (220, 650),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.85,
-                CYAN,
-                2,
-                cv2.LINE_AA
+            hand_count = (
+                len(hand_results.multi_hand_landmarks)
+                if hand_results.multi_hand_landmarks
+                else 0
             )
 
+            if hand_count == 0:
+                status = "SHOW BOTH HANDS"
+            elif hand_count == 1:
+                status = "SHOW YOUR SECOND HAND"
+            else:
+                status = "MOVE FINGERTIPS FARTHER APART"
+
+        # Status information
+        cv2.putText(
+            frame,
+            status,
+            (20, 35),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            CYAN,
+            2,
+            cv2.LINE_AA
+        )
+
+        cv2.putText(
+            frame,
+            "M: CHANGE MODE     Q: EXIT",
+            (20, HEIGHT - 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            WHITE,
+            1,
+            cv2.LINE_AA
+        )
+
         cv2.imshow(
-            "AR FACE VIRTUAL SCREEN",
+            "AR VIRTUAL SCREEN - HAND GESTURES",
             frame
         )
 
-        if cv2.waitKey(1) & 0xFF == ord("q"):
+        key = cv2.waitKey(1) & 0xFF
+
+        if key == ord("q"):
             break
+
+        if key == ord("m"):
+
+            mode = (mode + 1) % 3
+
+            print("Visual mode:", mode)
 
     camera.release()
 
@@ -494,12 +704,12 @@ def run():
 
     cv2.destroyAllWindows()
 
-    print("AR SCREEN CLOSED")
+    print("AR VIRTUAL SCREEN CLOSED")
 
 
-# =========================================
-# START
-# =========================================
+# =====================================================
+# START APPLICATION
+# =====================================================
 
 if __name__ == "__main__":
     run()
